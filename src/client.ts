@@ -1781,7 +1781,10 @@ export class SandboxClient {
     const controllers = new Set<AbortController>();
     const connectionTasks = new Set<Promise<void>>();
     let closing = false;
-    const server = net.createServer((socket) => {
+    // allowHalfOpen: a client that half-closes after its request (shutdown
+    // SHUT_WR, `nc -N`) must still receive the sandbox's response, so Node
+    // must not end the writable side when the readable side ends.
+    const server = net.createServer({ allowHalfOpen: true }, (socket) => {
       sockets.add(socket);
       socket.on('close', () => sockets.delete(socket));
       // Guard the window before forwardConnection attaches its own handlers
@@ -1922,9 +1925,17 @@ export class SandboxClient {
         }
         if (input.size >= 64) socket.pause();
       });
+      // A local half-close ends only the upload: the sandbox sees EOF and the
+      // socket, opened with allowHalfOpen, stays writable for the response.
       socket.on('end', () => input.end());
       socket.on('error', (error) => input.end(error));
-      socket.on('close', () => input.end());
+      // Once the socket is fully closed (reset or destroyed) no response can
+      // reach the client, so cancel the stream instead of waiting on the sandbox.
+      const localClosed = new AbortController();
+      socket.on('close', () => {
+        input.end();
+        localClosed.abort(new SdkError('canceled', 'local connection closed'));
+      });
 
       const onAbort = (): void => {
         input.end(new SdkError('canceled', 'forward connection closed'));
@@ -1933,8 +1944,9 @@ export class SandboxClient {
       signal.addEventListener('abort', onAbort, { once: true });
 
       try {
+        const streamSignal = AbortSignal.any([signal, localClosed.signal]);
         const frames = routedStream(owner, ({ headers, onHeader, ready }) =>
-          this.grpc.forwardTcp(heldUntilReady(init, input, ready), { signal, headers, onHeader }),
+          this.grpc.forwardTcp(heldUntilReady(init, input, ready), { signal: streamSignal, headers, onHeader }),
         );
         for await (const frame of frames) {
           if (frame.payload.case !== 'data') continue;
