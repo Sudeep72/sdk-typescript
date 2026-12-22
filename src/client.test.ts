@@ -10,11 +10,12 @@
 import * as net from 'node:net';
 import type { MessageInitShape } from '@bufbuild/protobuf';
 import { Code, ConnectError, createRouterTransport, type ServiceImpl, type Transport } from '@connectrpc/connect';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
 import {
   __setSshCleanupTimeoutMsForTests,
   __setWatchLogsBackoffSleepForTests,
   errorCode,
+  type ForwardOptions,
   Pager,
   PHASE_NAMES,
   POLICY_SOURCE_NAMES,
@@ -27,6 +28,7 @@ import {
   STATUS_NAMES,
   type WatchEvent,
 } from './client.js';
+import type { SdkError } from './errors.js';
 import {
   OpenShell,
   ServiceAuthorizationMode as ProtoServiceAuthorizationMode,
@@ -2523,7 +2525,8 @@ describe('forward', () => {
 
   // A client that half-closes after its request (shutdown(SHUT_WR), `nc -N`)
   // must still get the response; a full close by either side must still tear
-  // the tunnel down.
+  // the tunnel down, and a half-closed connection the sandbox never answers
+  // is bounded by halfCloseIdleTimeoutSecs.
   describe('TCP half-close', () => {
     type ForwardTcp = NonNullable<ServiceImpl<typeof OpenShell>['forwardTcp']>;
 
@@ -2535,8 +2538,12 @@ describe('forward', () => {
       return { promise, resolve };
     }
 
-    function forwardSandbox(id: string, forwardTcp: ForwardTcp, onRevoke?: () => void): SandboxClient {
-      return client({
+    // A ready sandbox whose forwardTcp is `forwardTcp`. `revokes` counts token
+    // revokes and `revoked` resolves on the first one.
+    function forwardSandbox(id: string, forwardTcp: ForwardTcp) {
+      const revoked = deferred();
+      const state = { revokes: 0, revoked: revoked.promise };
+      const sandbox = client({
         getSandbox: () => readySandbox('sb', id),
         createSshSession: () => ({
           sandboxId: id,
@@ -2548,11 +2555,20 @@ describe('forward', () => {
           expirationTime: undefined,
         }),
         revokeSshSession: () => {
-          onRevoke?.();
+          state.revokes++;
+          revoked.resolve();
           return { outcome: 1 };
         },
         forwardTcp,
       });
+      return { sandbox, state };
+    }
+
+    // Open a forward and close it when the test ends, even on failure.
+    async function openForward(sandbox: SandboxClient, opts: Omit<ForwardOptions, 'targetPort'> = {}) {
+      const handle = await sandbox.forward('sb', { targetPort: 9000, ...opts });
+      onTestFinished(() => handle.close());
+      return handle;
     }
 
     // Read the upload up to the client's EOF.
@@ -2573,88 +2589,169 @@ describe('forward', () => {
 
     const dataFrame = (value: Uint8Array) => ({ payload: { case: 'data' as const, value } });
 
-    // Connect, send the request, half-close the write side, and collect the
-    // response up to the forward's EOF.
-    function halfCloseRequest(port: number, host: string, request: string): Promise<Buffer> {
-      return new Promise<Buffer>((resolve, reject) => {
-        const socket = net.connect(port, host, () => socket.end(request));
-        const chunks: Buffer[] = [];
+    // Connect, send the request, and half-close the write side. `response`
+    // collects every byte up to the forward's EOF; `closed` resolves on close.
+    function halfCloseClient(port: number, host: string, request: string) {
+      const chunks: Buffer[] = [];
+      const socket = net.connect(port, host, () => socket.end(request));
+      const response = new Promise<Buffer>((resolve, reject) => {
         socket.on('data', (d: Buffer) => chunks.push(d));
         socket.on('end', () => resolve(Buffer.concat(chunks)));
         socket.on('error', reject);
       });
+      // Tests that only await `closed` must not leave a rejection unhandled.
+      response.catch(() => {});
+      const closed = new Promise<Buffer>((resolve) => {
+        socket.on('close', () => resolve(Buffer.concat(chunks)));
+      });
+      return { socket, response, closed };
     }
 
     it('delivers the sandbox response after the local client half-closes', async () => {
       const upload = deferred<string>();
-      const revoked = deferred();
-      const sandbox = forwardSandbox(
-        'sb-id-half',
-        async function* (requests) {
-          upload.resolve(await readUpload(requests));
-          // Reply only after the upload EOF, as an HTTP/1.0 server would.
-          yield dataFrame(enc('RESP'));
-          yield dataFrame(enc('ONSE'));
-        },
-        revoked.resolve,
-      );
+      const { sandbox, state } = forwardSandbox('sb-id-half', async function* (requests) {
+        upload.resolve(await readUpload(requests));
+        // Reply only after the upload EOF, as an HTTP/1.0 server would.
+        yield dataFrame(enc('RESP'));
+        yield dataFrame(enc('ONSE'));
+      });
 
-      const handle = await sandbox.forward('sb', { targetPort: 9000 });
-      const response = await halfCloseRequest(handle.localPort, handle.localHost, 'REQUEST');
+      const handle = await openForward(sandbox);
+      const { response } = halfCloseClient(handle.localPort, handle.localHost, 'REQUEST');
 
       // The sandbox saw the whole request and then EOF on the upload stream.
       await expect(upload.promise).resolves.toBe('REQUEST');
-      expect(response.toString()).toBe('RESPONSE');
-      await revoked.promise;
-      await handle.close();
+      expect((await response).toString()).toBe('RESPONSE');
+      await state.revoked;
     });
 
     it('streams a large response with backpressure after a half-close', async () => {
       const CHUNKS = 64;
       const CHUNK = 64 * 1024;
-      const sandbox = forwardSandbox('sb-id-half-bp', async function* (requests) {
+      const { sandbox } = forwardSandbox('sb-id-half-bp', async function* (requests) {
         await readUpload(requests);
         for (let i = 0; i < CHUNKS; i++) yield dataFrame(new Uint8Array(CHUNK).fill(i & 0xff));
       });
 
-      const handle = await sandbox.forward('sb', { targetPort: 9000 });
-      const response = await halfCloseRequest(handle.localPort, handle.localHost, 'GET');
+      const handle = await openForward(sandbox);
+      const response = await halfCloseClient(handle.localPort, handle.localHost, 'GET').response;
 
       expect(response.length).toBe(CHUNKS * CHUNK);
       for (let i = 0; i < CHUNKS; i++) expect(response[i * CHUNK + CHUNK - 1]).toBe(i & 0xff);
-      await handle.close();
+    });
+
+    it('cancels a half-closed connection whose response stalls past the idle timeout', async () => {
+      const streamSignal = deferred<AbortSignal>();
+      const errors: SdkError[] = [];
+      const reported = deferred();
+      const { sandbox, state } = forwardSandbox('sb-id-idle', async function* (requests, ctx) {
+        streamSignal.resolve(ctx.signal);
+        await readUpload(requests);
+        // Start the response, then hold the stream open without progress.
+        yield dataFrame(enc('partial'));
+        await waitForAbort(ctx.signal);
+      });
+
+      const handle = await openForward(sandbox, {
+        halfCloseIdleTimeoutSecs: 0.1,
+        onConnectionError: (error) => {
+          errors.push(error);
+          reported.resolve();
+        },
+      });
+      const { closed } = halfCloseClient(handle.localPort, handle.localHost, 'REQUEST');
+
+      // The RPC is canceled, the local socket closed after the bytes that did
+      // arrive, the token revoked, and the expiry reported once.
+      await waitForAbort(await streamSignal.promise);
+      expect((await closed).toString()).toBe('partial');
+      await state.revoked;
+      await reported.promise;
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatchObject({ code: 'canceled' });
+      expect(errors[0]?.message).toContain('half-closed');
+      expect(state.revokes).toBe(1);
+    });
+
+    it('keeps a half-closed connection open while the response makes progress', async () => {
+      const FRAMES = 8;
+      const errors: SdkError[] = [];
+      const { sandbox, state } = forwardSandbox('sb-id-progress', async function* (requests) {
+        await readUpload(requests);
+        // Spread the response over several idle timeouts' worth of time; every
+        // gap stays well inside one timeout.
+        for (let i = 0; i < FRAMES; i++) {
+          await new Promise((r) => setTimeout(r, 60));
+          yield dataFrame(enc(`${i}`));
+        }
+      });
+
+      const handle = await openForward(sandbox, {
+        halfCloseIdleTimeoutSecs: 0.25,
+        onConnectionError: (error) => errors.push(error),
+      });
+      const response = await halfCloseClient(handle.localPort, handle.localHost, 'REQUEST').response;
+
+      expect(response.toString()).toBe('01234567');
+      await state.revoked;
+      expect(errors).toEqual([]);
+    });
+
+    it('clears the idle timer once the response completes', async () => {
+      const errors: SdkError[] = [];
+      const { sandbox, state } = forwardSandbox('sb-id-idle-clear', async function* (requests) {
+        await readUpload(requests);
+        yield dataFrame(enc('done'));
+      });
+
+      const handle = await openForward(sandbox, {
+        halfCloseIdleTimeoutSecs: 0.05,
+        onConnectionError: (error) => errors.push(error),
+      });
+      const { response, closed } = halfCloseClient(handle.localPort, handle.localHost, 'REQUEST');
+      expect((await response).toString()).toBe('done');
+      await closed;
+      await state.revoked;
+
+      // Outlast several timeouts: a leaked timer would report a spurious
+      // cancellation or tear the connection down a second time.
+      await new Promise((r) => setTimeout(r, 200));
+      expect(errors).toEqual([]);
+      expect(state.revokes).toBe(1);
+    });
+
+    it('rejects an invalid halfCloseIdleTimeoutSecs', async () => {
+      const { sandbox } = forwardSandbox('sb-id-idle-invalid', async function* () {});
+      for (const halfCloseIdleTimeoutSecs of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+        await expect(sandbox.forward('sb', { targetPort: 9000, halfCloseIdleTimeoutSecs })).rejects.toMatchObject({
+          code: 'invalid_config',
+        });
+      }
     });
 
     it('tears the tunnel down when the local client closes and the sandbox closes on EOF', async () => {
       const upload = deferred<string>();
-      const revoked = deferred();
-      const sandbox = forwardSandbox(
+      const { sandbox, state } = forwardSandbox(
         'sb-id-full-local',
         // biome-ignore lint/correctness/useYield: the sandbox closes on the upload EOF without replying
         async function* (requests) {
           upload.resolve(await readUpload(requests));
         },
-        revoked.resolve,
       );
 
-      const handle = await sandbox.forward('sb', { targetPort: 9000 });
-      const clientClosed = new Promise<void>((resolve, reject) => {
-        const socket = net.connect(handle.localPort, handle.localHost, () => socket.end('bye'));
-        socket.resume();
-        socket.on('close', () => resolve());
-        socket.on('error', reject);
-      });
+      const handle = await openForward(sandbox);
+      const { closed } = halfCloseClient(handle.localPort, handle.localHost, 'bye');
 
       await expect(upload.promise).resolves.toBe('bye');
-      await clientClosed;
-      await revoked.promise;
-      await handle.close();
+      await closed;
+      await state.revoked;
     });
 
     it('cancels the stream when the local client fully closes while the sandbox keeps sending', async () => {
-      const aborted = deferred();
-      const onConnectionError = deferred<unknown>();
-      const sandbox = forwardSandbox('sb-id-full-close', async function* (requests, ctx) {
+      const streamSignal = deferred<AbortSignal>();
+      const reported = deferred<SdkError>();
+      const { sandbox, state } = forwardSandbox('sb-id-full-close', async function* (requests, ctx) {
+        streamSignal.resolve(ctx.signal);
         await readUpload(requests);
         // Keep replying after the EOF, as a server that ignores half-close would.
         // Each write reaches a closed peer, which resets the local socket.
@@ -2662,13 +2759,9 @@ describe('forward', () => {
           yield dataFrame(enc('more'));
           await new Promise((r) => setImmediate(r));
         }
-        aborted.resolve();
       });
 
-      const handle = await sandbox.forward('sb', {
-        targetPort: 9000,
-        onConnectionError: onConnectionError.resolve,
-      });
+      const handle = await openForward(sandbox, { onConnectionError: reported.resolve });
       await new Promise<void>((resolve) => {
         const socket = net.connect(handle.localPort, handle.localHost, () => {
           // Full close: send FIN, then drop the socket without reading.
@@ -2680,16 +2773,15 @@ describe('forward', () => {
         socket.on('error', () => {});
       });
 
-      await aborted.promise;
-      await expect(onConnectionError.promise).resolves.toMatchObject({ code: 'canceled' });
-      await handle.close();
+      await waitForAbort(await streamSignal.promise);
+      await expect(reported.promise).resolves.toMatchObject({ code: 'canceled' });
+      await state.revoked;
     });
 
     it('cancels the stream when the local client resets mid-request', async () => {
       const received = deferred();
       const streamSignal = deferred<AbortSignal>();
-      const revoked = deferred();
-      const sandbox = forwardSandbox(
+      const { sandbox, state } = forwardSandbox(
         'sb-id-reset-mid',
         // biome-ignore lint/correctness/useYield: the client resets before the sandbox replies
         async function* (requests, ctx) {
@@ -2699,10 +2791,9 @@ describe('forward', () => {
           }
           await waitForAbort(ctx.signal);
         },
-        revoked.resolve,
       );
 
-      const handle = await sandbox.forward('sb', { targetPort: 9000, onConnectionError: () => {} });
+      const handle = await openForward(sandbox, { onConnectionError: () => {} });
       const socket = net.connect(handle.localPort, handle.localHost, () => socket.write('partial'));
       socket.on('error', () => {});
       await received.promise;
@@ -2710,21 +2801,15 @@ describe('forward', () => {
       // A reset is a full close, never a half-close the sandbox could answer.
       socket.resetAndDestroy();
       await waitForAbort(await streamSignal.promise);
-      await revoked.promise;
-      await handle.close();
+      await state.revoked;
     });
 
     it('closes the local socket when the sandbox closes first', async () => {
-      const revoked = deferred();
-      const sandbox = forwardSandbox(
-        'sb-id-remote-close',
-        async function* () {
-          yield dataFrame(enc('bye'));
-        },
-        revoked.resolve,
-      );
+      const { sandbox, state } = forwardSandbox('sb-id-remote-close', async function* () {
+        yield dataFrame(enc('bye'));
+      });
 
-      const handle = await sandbox.forward('sb', { targetPort: 9000 });
+      const handle = await openForward(sandbox);
       const received = await new Promise<string>((resolve, reject) => {
         const socket = net.connect(handle.localPort, handle.localHost);
         const chunks: Buffer[] = [];
@@ -2734,14 +2819,13 @@ describe('forward', () => {
       });
 
       expect(received).toBe('bye');
-      await revoked.promise;
-      await handle.close();
+      await state.revoked;
     });
 
     it('close() cancels a stream still waiting on the sandbox after a half-close', async () => {
       const upload = deferred<string>();
       const streamSignal = deferred<AbortSignal>();
-      const sandbox = forwardSandbox(
+      const { sandbox, state } = forwardSandbox(
         'sb-id-half-cancel',
         // biome-ignore lint/correctness/useYield: the forward closes before the sandbox replies
         async function* (requests, ctx) {
@@ -2751,23 +2835,50 @@ describe('forward', () => {
         },
       );
 
-      const handle = await sandbox.forward('sb', { targetPort: 9000 });
-      const clientClosed = new Promise<void>((resolve) => {
-        const socket = net.connect(handle.localPort, handle.localHost, () => socket.end('REQUEST'));
-        socket.resume();
-        socket.on('close', () => resolve());
-        socket.on('error', () => {});
-      });
+      const handle = await openForward(sandbox);
+      const { closed } = halfCloseClient(handle.localPort, handle.localHost, 'REQUEST');
       await expect(upload.promise).resolves.toBe('REQUEST');
 
       await handle.close();
       expect((await streamSignal.promise).aborted).toBe(true);
-      await clientClosed;
+      await closed;
+      expect(state.revokes).toBe(1);
+    });
+
+    it('caller abort cancels a stream still waiting on the sandbox after a half-close', async () => {
+      const upload = deferred<string>();
+      const streamSignal = deferred<AbortSignal>();
+      const errors: SdkError[] = [];
+      const { sandbox, state } = forwardSandbox(
+        'sb-id-half-abort',
+        // biome-ignore lint/correctness/useYield: the caller aborts before the sandbox replies
+        async function* (requests, ctx) {
+          streamSignal.resolve(ctx.signal);
+          upload.resolve(await readUpload(requests));
+          await waitForAbort(ctx.signal);
+        },
+      );
+
+      const caller = new AbortController();
+      const handle = await openForward(sandbox, {
+        signal: caller.signal,
+        onConnectionError: (error) => errors.push(error),
+      });
+      const { closed } = halfCloseClient(handle.localPort, handle.localHost, 'REQUEST');
+      await expect(upload.promise).resolves.toBe('REQUEST');
+
+      caller.abort();
+      await handle.closed;
+      expect((await streamSignal.promise).aborted).toBe(true);
+      await closed;
+      expect(state.revokes).toBe(1);
+      // Teardown cancellations are not per-connection failures.
+      expect(errors).toEqual([]);
     });
 
     it('reports a stream error after a half-close and closes the local socket', async () => {
       const reported = deferred<unknown>();
-      const sandbox = forwardSandbox(
+      const { sandbox, state } = forwardSandbox(
         'sb-id-half-error',
         // biome-ignore lint/correctness/useYield: the sandbox fails before replying
         async function* (requests) {
@@ -2776,17 +2887,12 @@ describe('forward', () => {
         },
       );
 
-      const handle = await sandbox.forward('sb', { targetPort: 9000, onConnectionError: reported.resolve });
-      const clientClosed = new Promise<void>((resolve) => {
-        const socket = net.connect(handle.localPort, handle.localHost, () => socket.end('REQUEST'));
-        socket.resume();
-        socket.on('close', () => resolve());
-        socket.on('error', () => {});
-      });
+      const handle = await openForward(sandbox, { onConnectionError: reported.resolve });
+      const { closed } = halfCloseClient(handle.localPort, handle.localHost, 'REQUEST');
 
       await expect(reported.promise).resolves.toMatchObject({ code: 'rpc' });
-      await clientClosed;
-      await handle.close();
+      await closed;
+      await state.revoked;
     });
   });
 });
